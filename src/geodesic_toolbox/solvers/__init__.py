@@ -28,6 +28,12 @@ from .georce import (
     GEORCERunStats,
 )
 from .graph import SolverGraph, SolverGraphFinsler
+from .optimised_georce import (
+    OptimizedGEORCE,
+    OptimizedGEORCEFinsler,
+    OptimizedGEORCERunStats,
+    OptimizedGEORCEFinslerRunStats,
+)
 from .shooting import ShootingSolver
 from .spline import (
     GeodesicSolverSpline,
@@ -47,6 +53,10 @@ __all__ = [
     "GEORCEIterationStats",
     "GEORCELineSearchStats",
     "GEORCERunStats",
+    "OptimizedGEORCE",
+    "OptimizedGEORCERunStats",
+    "OptimizedGEORCEFinsler",
+    "OptimizedGEORCEFinslerRunStats",
     "GeodesicDistanceSolver",
     "GeodesicSolverSpline",
     "GeodesicSolverSplineFinsler",

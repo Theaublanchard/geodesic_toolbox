@@ -10,8 +10,8 @@ from ..cometric import CoMetric
 from ..finsler import FinslerMetric
 from .base import GeodesicDistanceSolver
 from .bvp import BVP_ode
-from .georce import GEORCE, GEORCEFinsler
 from .graph import SolverGraph, SolverGraphFinsler
+from .optimised_georce import OptimizedGEORCE, OptimizedGEORCEFinsler
 from .spline import GeodesicSolverSpline, GeodesicSolverSplineFinsler
 
 
@@ -69,7 +69,8 @@ class SolverGraphBVP(GeodesicDistanceSolver):
 class SolverGraphGEORCE(GeodesicDistanceSolver):
     """
     Chained solver. First the initial trajectory are computed using
-    a graph based approach. Then they are refined using the GEORCE solver.
+    a graph based approach. Then they are refined using the batched
+    :class:`OptimizedGEORCE` solver.
     """
 
     def __init__(
@@ -100,7 +101,7 @@ class SolverGraphGEORCE(GeodesicDistanceSolver):
             max_data_count=max_data_count,
             smooth_curve=smooth_curve,
         )
-        self.georce_solver = GEORCE(
+        self.georce_solver = OptimizedGEORCE(
             cometric=cometric,
             T=T,
             max_iter=max_iter,
@@ -139,10 +140,11 @@ class SolverGraphGEORCE(GeodesicDistanceSolver):
         return final_traj
 
 
-class SolverGraphGEORCEFinsler(GEORCEFinsler):
+class SolverGraphGEORCEFinsler(torch.nn.Module):
     """
-    Chained solver. First the initial trajectory are computed using
-    a graph based approach. Then they are refined using the GEORCE solver.
+    Chained solver. First the initial trajectories are computed using a
+    graph based approach. Then they are refined using the batched
+    :class:`OptimizedGEORCEFinsler` solver.
     """
 
     def __init__(
@@ -161,16 +163,9 @@ class SolverGraphGEORCEFinsler(GEORCEFinsler):
         max_data_count: None | int = None,
         smooth_curve: bool = True,
     ):
-        super().__init__(
-            finsler=finsler,
-            T=T,
-            max_iter=max_iter,
-            tol=tol,
-            rho=rho,
-            c=c,
-            alpha_0=alpha_0,
-            pbar=pbar_georce,
-        )
+        super().__init__()
+        self.finsler = finsler
+        self.T = T
         self.graph_solver = SolverGraphFinsler(
             finsler_metric=finsler,
             data=data,
@@ -180,6 +175,32 @@ class SolverGraphGEORCEFinsler(GEORCEFinsler):
             max_data_count=max_data_count,
             smooth_curve=smooth_curve,
         )
+        self.georce_solver = OptimizedGEORCEFinsler(
+            finsler=finsler,
+            T=T,
+            max_iter=max_iter,
+            tol=tol,
+            rho=rho,
+            c=c,
+            alpha_0=alpha_0,
+            pbar=pbar_georce,
+        )
+
+    def compute_distance(self, traj: Tensor, tangent_vectors: Tensor = None) -> Tensor:
+        """Compute the distance of each trajectory under the Finsler metric.
+
+        Mirrors :meth:`GEORCEFinsler.compute_distance` so callers can compare
+        the graph and refined trajectories.
+        """
+        if tangent_vectors is None:
+            tangent_vectors = torch.zeros_like(traj)
+            tangent_vectors[:, :-1, :] = traj[:, 1:, :] - traj[:, :-1, :]
+            tangent_vectors[:, -1, :] = traj[:, -1, :] - traj[:, -2, :]
+        distances = self.finsler(
+            traj[:, :-1].reshape(-1, traj.shape[-1]),
+            tangent_vectors[:, :-1].reshape(-1, traj.shape[-1]),
+        ).reshape(traj.shape[0], traj.shape[1] - 1)
+        return distances.relu().sum(dim=1)
 
     def get_trajectories(self, q0: Tensor, q1: Tensor) -> Tensor:
         """Given the start and end points, compute the geodesic path between the two.
@@ -192,8 +213,8 @@ class SolverGraphGEORCEFinsler(GEORCEFinsler):
         traj_q : Tensor (b,n_pts,dim), points on the trajectory
         """
         pts_on_traj_graph = self.graph_solver.get_trajectories(q0, q1, connect_euclidean=True)
-        pts_on_traj_georce = super().get_trajectories(
-            q0, q1, pts_on_traj_graph[:, 1:-1, :].detach()
+        pts_on_traj_georce = self.georce_solver.get_trajectories(
+            q0, q1, pts_on_traj_graph[:, 1:-1, :].clone().detach()
         )
         final_traj = torch.zeros_like(pts_on_traj_georce)
         # Return the trajectory with the smallest distance
@@ -202,13 +223,30 @@ class SolverGraphGEORCEFinsler(GEORCEFinsler):
         for b in range(B):
             traj_graph = pts_on_traj_graph[b, :, :]
             traj_georce = pts_on_traj_georce[b]
-            dst_graph_ = self.dst_func(q0[b], q1[b], traj_graph[1:-1])
-            dst_georce_ = self.dst_func(q0[b], q1[b], traj_georce[1:-1])
+            dst_graph_ = self.compute_distance(traj_graph.unsqueeze(0))
+            dst_georce_ = self.compute_distance(traj_georce.unsqueeze(0))
             if dst_graph_ < dst_georce_:
                 final_traj[b] = traj_graph.detach().clone()
             else:
                 final_traj[b] = pts_on_traj_georce[b].detach().clone()
         return final_traj
+
+    def forward(self, q0: Tensor, q1: Tensor) -> Tensor:
+        """Compute the geodesic distance between q0 and q1.
+
+        Parameters
+        ----------
+        q0 : Tensor (B, d)
+            Starting points.
+        q1 : Tensor (B, d)
+            Ending points.
+
+        Returns
+        -------
+        dst : Tensor (B,)
+            Geodesic distances.
+        """
+        return self.compute_distance(self.get_trajectories(q0, q1))
 
 
 class SolverGraphSpline(GeodesicDistanceSolver):
@@ -351,6 +389,23 @@ class SolverGraphSplineFinsler(torch.nn.Module):
         distance = torch.stack(distance, dim=0)  # (B,T-1)
         distance = distance.relu().sum(dim=1)  # (B,)
         return distance
+
+    def forward(self, q0: Tensor, q1: Tensor) -> Tensor:
+        """Compute the geodesic distance between q0 and q1.
+
+        Parameters
+        ----------
+        q0 : Tensor (B, d)
+            Starting points.
+        q1 : Tensor (B, d)
+            Ending points.
+
+        Returns
+        -------
+        dst : Tensor (B,)
+            Geodesic distances.
+        """
+        return self.compute_distance(self.get_trajectories(q0, q1))
 
     def get_trajectories(self, q0: Tensor, q1: Tensor) -> Tensor:
         """Given the start and end points, compute the geodesic path between the two.
