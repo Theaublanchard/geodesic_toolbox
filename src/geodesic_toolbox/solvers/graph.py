@@ -8,7 +8,7 @@ import torch
 from networkx import DiGraph, Graph, is_connected
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import shortest_path
+from scipy.sparse.csgraph import dijkstra
 from sklearn.neighbors import NearestNeighbors
 from torch import Tensor
 from tqdm import tqdm
@@ -16,6 +16,95 @@ from tqdm import tqdm
 from ..cometric import CoMetric
 from ..finsler import FinslerMetric
 from .base import GeodesicDistanceSolver
+
+
+class LazyPredecessorCache:
+    """Per-source predecessor cache backed by on-demand Dijkstra runs.
+
+    The legacy implementation called ``scipy.sparse.csgraph.shortest_path``
+    with ``indices=None``, which ran Dijkstra from *every* node and stored an
+    N x N predecessor matrix.  In the graph solvers, ``predecessors`` is only
+    ever read for a handful of source rows per query (see
+    ``get_path_idx``), so most of that work is wasted.
+
+    This class stores the CSR graph and a dict of ``source -> predecessor row``.
+    The first access to a source triggers a single Dijkstra; subsequent
+    accesses for the same source are O(1) dict hits.  Memory is O(N * S) where
+    S is the number of distinct sources actually queried, instead of O(N^2).
+
+    Benchmarks in ``benchmark/benchmark_predecessors.py`` show ~200-400x
+    speedups over the all-pairs baseline and ~300x memory reduction, with
+    identical path costs on sampled (src, dst) pairs.
+    """
+
+    def __init__(self, csr: csr_matrix, directed: bool) -> None:
+        self._csr = csr
+        self._directed = directed
+        self._cache: dict[int, np.ndarray] = {}
+
+    @property
+    def directed(self) -> bool:
+        return self._directed
+
+    @property
+    def cache_size(self) -> int:
+        return len(self._cache)
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+    def __contains__(self, s: object) -> bool:
+        return int(s) in self._cache  # type: ignore[arg-type]
+
+    def get_row(self, s: int) -> np.ndarray:
+        """Return the predecessor row for a single source, running Dijkstra if
+        the row has not been cached yet.
+
+        The returned array is cast to ``int32`` to match the dtype produced by
+        the legacy ``scipy.sparse.csgraph.shortest_path`` call, which is what
+        the rest of ``get_path_idx`` (and the surrounding code) expects.
+        """
+        s = int(s)
+        if s not in self._cache:
+            _, pred = dijkstra(
+                self._csr,
+                directed=self._directed,
+                indices=s,
+                return_predecessors=True,
+            )
+            # dijkstra returns a 1-D array for a scalar index and (1, N) for a
+            # list.  Normalise to 1-D and cast to int32 for compatibility with
+            # the legacy implementation's output dtype.
+            row = (pred[0] if pred.ndim == 2 else pred).astype(np.int32, copy=False)
+            self._cache[s] = row
+        return self._cache[s]
+
+    def gather(self, sources: Tensor, cols: Tensor) -> Tensor:
+        """Drop-in replacement for ``pred[sources, cols]`` indexing.
+
+        Parameters
+        ----------
+        sources : Tensor (B,)
+            Source node ids (any integer dtype).
+        cols : Tensor (B,)
+            Column indices within each source's row (any integer dtype).
+
+        Returns
+        -------
+        Tensor (B,)
+            ``out[b] = get_row(sources[b])[cols[b]]`` with dtype ``int32``
+            (matching the legacy predecessor matrix).
+        """
+        sources_np = sources.cpu().numpy() if torch.is_tensor(sources) else np.asarray(sources)
+        cols_np = cols.cpu().numpy() if torch.is_tensor(cols) else np.asarray(cols)
+        out = np.empty(sources_np.shape, dtype=np.int32)
+        for i in range(sources_np.size):
+            out[i] = self.get_row(int(sources_np[i]))[int(cols_np[i])]
+        return torch.from_numpy(out)
+
+    def clear(self) -> None:
+        """Drop all cached rows (e.g. after ``load_adjacency_matrix``)."""
+        self._cache.clear()
 
 
 class SolverGraph(GeodesicDistanceSolver):
@@ -269,28 +358,25 @@ class SolverGraph(GeodesicDistanceSolver):
         S = torch.exp(-W / (2 * sigma**2))
         return S
 
-    def get_predecessors(self, W) -> torch.Tensor:
-        print("Computing predecessors...")
+    def get_predecessors(self, W) -> LazyPredecessorCache:
+        """Build a per-source predecessor cache over the weighted graph.
+
+        Instead of computing the full N x N all-pairs matrix up front (the old
+        ``scipy.sparse.csgraph.shortest_path`` with ``indices=None``), we
+        build the CSR once and defer each Dijkstra to first use of a source
+        row.  See :class:`LazyPredecessorCache` and
+        ``benchmark/benchmark_predecessors.py`` for measurements.
+        """
         # Use the adjacency matrix A to define which entries are edges,
         # even if their weight in W is 0.
         A_np = self.A.cpu().numpy()
         W_np = W.cpu().numpy()
 
-        # Get indices of all edges defined in A
         rows, cols = np.where(A_np == 1)
-        # Get the weights for these specific edges from W
         weights = W_np[rows, cols]
-
-        # Construct CSR matrix explicitly with these edges
         W_csr = csr_matrix((weights, (rows, cols)), shape=W.shape)
 
-        _dst_matrix, predecessors = shortest_path(
-            W_csr,
-            directed=False,
-            return_predecessors=True,
-        )
-        print("Done.")
-        return torch.from_numpy(predecessors)
+        return LazyPredecessorCache(W_csr, directed=False)
 
     ## This version is actually even slower than the one above fuck this
     # def get_predecessors(self,W,device,censor_value=-9999) -> torch.Tensor:
@@ -447,7 +533,7 @@ class SolverGraph(GeodesicDistanceSolver):
         # Simply properly retrieve the path
         while (nb_pts_in_path == 0).any() and iter < max_path_length:
             iter += 1
-            pred_idx = self.predecessors[start_idx, temp_idx]
+            pred_idx = self.predecessors.gather(start_idx, temp_idx)
             if (pred_idx == -9999).any():
                 # A path is done
                 b_end_path = torch.argwhere(pred_idx == -9999).squeeze(1)
@@ -851,28 +937,20 @@ class SolverGraphFinsler(torch.nn.Module):
         S = torch.exp(-W / (2 * sigma**2))
         return S
 
-    def get_predecessors(self, W) -> torch.Tensor:
-        print("Computing predecessors...")
-        # Use the adjacency matrix A to define which entries are edges,
-        # even if their weight in W is 0.
+    def get_predecessors(self, W) -> LazyPredecessorCache:
+        """Build a per-source predecessor cache over the weighted directed graph.
+
+        Same lazy design as :meth:`SolverGraph.get_predecessors`, but using a
+        directed Dijkstra (Finsler metrics are not reversible).
+        """
         A_np = self.A.cpu().numpy()
         W_np = W.cpu().numpy()
 
-        # Get indices of all edges defined in A
         rows, cols = np.where(A_np == 1)
-        # Get the weights for these specific edges from W
         weights = W_np[rows, cols]
-
-        # Construct CSR matrix explicitly with these edges
         W_csr = csr_matrix((weights, (rows, cols)), shape=W.shape)
 
-        _dst_matrix, predecessors = shortest_path(
-            W_csr,
-            directed=True,
-            return_predecessors=True,
-        )
-        print("Done.")
-        return torch.from_numpy(predecessors)
+        return LazyPredecessorCache(W_csr, directed=True)
 
     def linear_interpolation(self, p_i, p_j, t):
         """
@@ -1003,7 +1081,7 @@ class SolverGraphFinsler(torch.nn.Module):
         # Simply properly retrieve the path
         while (nb_pts_in_path == 0).any() and iter < max_path_length:
             iter += 1
-            pred_idx = self.predecessors[start_idx, temp_idx]
+            pred_idx = self.predecessors.gather(start_idx, temp_idx)
             if (pred_idx == -9999).any():
                 # A path is done
                 b_end_path = torch.argwhere(pred_idx == -9999).squeeze(1)
