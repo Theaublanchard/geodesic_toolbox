@@ -226,3 +226,228 @@ def test_georce_finsler_constant_like_metric():
     assert torch.isfinite(dst[-1])
     assert dst[-1] > 0
     assert torch.isfinite(E[-1])
+
+
+# ---------------------------------------------------------------------- #
+# OptimizedGEORCE (batched drop-in for GEORCE)
+# ---------------------------------------------------------------------- #
+
+
+def test_optimized_georce_identity_matches_euclidean():
+    # For the constant identity metric the geodesic is the straight line and
+    # the distance is the Euclidean norm of the displacement. The batched
+    # solver must agree for every trajectory in the batch simultaneously.
+    T = 20
+    solver = solvers.OptimizedGEORCE(
+        cometric.IdentityCoMetric(is_diag=True), T=T, max_iter=50, tol=1e-6
+    )
+    x0 = torch.tensor([[0.0, 0.0], [0.2, -0.3], [-1.0, 0.5]])
+    xT = torch.tensor([[1.0, 1.0], [0.8, 0.6], [0.3, -0.2]])
+    expected = torch.linalg.vector_norm(xT - x0, dim=1)
+
+    dst = solver(x0, xT)
+    assert dst.shape == (3,)
+    assert torch.allclose(dst, expected, atol=1e-3)
+    assert solver.georce_stats.converged
+
+    # get_trajectories returns the full trajectory including endpoints.
+    traj = solver.get_trajectories(x0, xT)
+    assert traj.shape == (3, T, 2)
+    assert torch.allclose(traj[:, 0], x0, atol=1e-6)
+    assert torch.allclose(traj[:, -1], xT, atol=1e-6)
+
+
+def test_optimized_georce_stats_shape_and_legibility():
+    T = 12
+    solver = solvers.OptimizedGEORCE(
+        cometric.IdentityCoMetric(is_diag=True), T=T, max_iter=50, tol=1e-6
+    )
+    x0 = torch.tensor([[0.0, 0.0], [0.1, 0.1]])
+    xT = torch.tensor([[1.0, 1.0], [0.5, 0.4]])
+    solver(x0, xT)
+
+    stats = solver.georce_stats
+    assert isinstance(stats, solvers.OptimizedGEORCERunStats)
+    # Every per-iteration tensor has shape (n_iter + 1, B): one initial row
+    # plus one row per iteration performed.
+    B = 2
+    n_rows = stats.n_iter + 1
+    for field in (
+        "distance",
+        "energy",
+        "grad_norm",
+        "alpha",
+        "line_search_backtracks",
+        "line_search_initial_energy",
+        "line_search_final_energy",
+    ):
+        tensor = getattr(stats, field)
+        assert tensor.shape == (n_rows, B), (field, tuple(tensor.shape))
+
+    # summary() must render without error and contain one line per row.
+    summary = stats.summary()
+    assert isinstance(summary, str)
+    assert len(summary.splitlines()) == n_rows + 1  # header + one line per row
+    # repr is a compact one-line monitoring string.
+    assert "OptimizedGEORCERunStats" in repr(stats)
+
+
+def test_optimized_georce_constant_metric_curved_init_regression():
+    # Regression port of test_georce_constant_metric_with_non_optimal_initial_guess:
+    # for a position-independent metric the force term v_t is exactly zero. The
+    # batched solver's _v_t must take the "no grad_fn -> zeros" branch (not
+    # raise) when the trajectory never requires grad, and still converge to the
+    # optimal straight-line energy even from a deliberately curved initial guess.
+    T = 12
+    solver = solvers.OptimizedGEORCE(
+        cometric.IdentityCoMetric(is_diag=True), T=T, max_iter=50, tol=1e-8
+    )
+    x0 = torch.tensor([[0.2, 0.4]])
+    xT = torch.tensor([[0.8, 0.6]])
+
+    t = torch.linspace(0, 1, T)
+    inner = x0[0][None, :] + t[1:-1, None] * (xT - x0)[0][None, :]
+    x_t_0 = inner + 0.1 * torch.sin(3 * torch.pi * t[1:-1, None])  # bend it
+    x_t_0 = x_t_0[None]  # (1, T-2, 2)
+    assert x_t_0.shape == (1, T - 2, 2)
+    expected = torch.linalg.vector_norm(xT - x0, dim=1)
+
+    dst = solver(x0, xT, x_t_0)
+    assert solver.georce_stats.n_iter >= 1
+    assert torch.allclose(dst, expected, atol=1e-3)
+
+
+def test_optimized_georce_land_non_constant_metric():
+    # The non-trivial case: a position-dependent diagonal cometric (LAND). Here
+    # v_t is genuinely nonzero and _get_mu runs through the diagonal branch.
+    # The solver must converge to a finite, positive distance and produce the
+    # expected trajectory shape for a small batch.
+    T = 25
+    centroids = torch.tensor([[0.0, 0.0], [0.3, 0.4], [0.7, 0.2], [0.5, 0.8], [0.2, 0.7]])
+    land = cometric.LANDCometric(centroids=centroids, alpha=1, reg_coef=1e-3)
+    solver = solvers.OptimizedGEORCE(land, T=T, max_iter=20, tol=1e-6)
+
+    x0 = torch.tensor([[0.05, 0.05], [0.1, 0.9]])
+    xT = torch.tensor([[0.9, 0.1], [0.95, 0.85]])
+
+    dst = solver(x0, xT)
+    assert dst.shape == (2,)
+    assert torch.isfinite(dst).all()
+    assert (dst > 0).all()
+
+    traj = solver.get_trajectories(x0, xT)
+    assert traj.shape == (2, T, 2)
+    assert torch.allclose(traj[:, 0], x0, atol=1e-6)
+    assert torch.allclose(traj[:, -1], xT, atol=1e-6)
+    assert solver.georce_stats is not None
+    assert solver.georce_stats.distance.shape[1] == 2
+
+
+# ---------------------------------------------------------------------- #
+# OptimizedGEORCEFinsler (batched drop-in for GEORCEFinsler)
+# ---------------------------------------------------------------------- #
+
+
+class LinearOneForm(torch.nn.Module):
+    """Position-dependent 1-form: omega(x) = W x (bounded by 0.3)."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.W = 0.3 * torch.randn(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.W
+
+
+def test_optimized_georce_finsler_matches_original():
+    # The batched Finsler solver must agree with the scalar GEORCEFinsler on
+    # the same (Randers) metric, for a small batch. This locks in the
+    # one-backward v_t / zeta_t formulation against the original's two
+    # forward-mode torch.func.grad calls.
+    T = 15
+    randers = finsler.RandersMetrics(
+        base_cometric=cometric.IdentityCoMetric(is_diag=True),
+        omega=LinearOneForm(dim=2),
+        beta=0.5,
+    )
+    orig = solvers.GEORCEFinsler(randers, T=T, max_iter=50, tol=1e-7)
+    opt = solvers.OptimizedGEORCEFinsler(randers, T=T, max_iter=50, tol=1e-7)
+
+    torch.manual_seed(0)
+    x0 = torch.rand(3, 2)
+    xT = torch.rand(3, 2)
+
+    d_orig = torch.stack([orig(x0[b : b + 1], xT[b : b + 1])[0] for b in range(3)])
+    d_opt = opt(x0, xT)
+    assert d_opt.shape == (3,)
+    assert torch.allclose(d_orig, d_opt, atol=1e-5)
+
+    traj = opt.get_trajectories(x0, xT)
+    assert traj.shape == (3, T, 2)
+    assert torch.allclose(traj[:, 0], x0, atol=1e-6)
+    assert torch.allclose(traj[:, -1], xT, atol=1e-6)
+
+
+def test_optimized_georce_finsler_constant_like_regression():
+    # Regression port of test_georce_finsler_constant_like_metric to the batched
+    # solver: with a constant base cometric AND a constant 1-form the force
+    # terms must still be computed without raising, from a deliberately curved
+    # initial guess, and converge to a finite positive distance.
+    T = 12
+    randers = finsler.RandersMetrics(
+        base_cometric=cometric.IdentityCoMetric(is_diag=True),
+        omega=ConstantOneForm(dim=2),
+        beta=0.5,
+    )
+    solver = solvers.OptimizedGEORCEFinsler(randers, T=T, max_iter=50, tol=1e-8)
+
+    x0 = torch.tensor([[0.2, 0.4]])
+    xT = torch.tensor([[0.8, 0.6]])
+    t = torch.linspace(0, 1, T)
+    inner = x0[0][None, :] + t[1:-1, None] * (xT - x0)[0][None, :]
+    x_t_0 = (inner + 0.1 * torch.sin(3 * torch.pi * t[1:-1, None]))[None]  # (1, T-2, 2)
+    assert x_t_0.shape == (1, T - 2, 2)
+
+    dst = solver(x0, xT, x_t_0)
+    assert torch.isfinite(dst)
+    assert dst > 0
+    # Stats must be populated and the final grad norm must be small (the
+    # solver drives the force terms toward zero even for a constant-like
+    # metric). We do not assert full convergence: the original
+    # test_georce_finsler_constant_like_metric only checks finite/positive.
+    assert solver.georce_stats is not None
+    assert solver.georce_stats.max_final_grad_norm < 1e-5
+
+
+def test_optimized_georce_finsler_stats_shape_and_legibility():
+    T = 12
+    randers = finsler.RandersMetrics(
+        base_cometric=cometric.IdentityCoMetric(is_diag=True),
+        omega=LinearOneForm(dim=2),
+        beta=0.5,
+    )
+    solver = solvers.OptimizedGEORCEFinsler(randers, T=T, max_iter=50, tol=1e-6)
+    torch.manual_seed(1)
+    x0 = torch.rand(2, 2)
+    xT = torch.rand(2, 2)
+    solver(x0, xT)
+
+    stats = solver.georce_stats
+    assert isinstance(stats, solvers.OptimizedGEORCEFinslerRunStats)
+    B = 2
+    n_rows = stats.n_iter + 1
+    for field in (
+        "distance",
+        "energy",
+        "grad_norm",
+        "alpha",
+        "line_search_backtracks",
+        "line_search_initial_energy",
+        "line_search_final_energy",
+    ):
+        tensor = getattr(stats, field)
+        assert tensor.shape == (n_rows, B), (field, tuple(tensor.shape))
+
+    summary = stats.summary()
+    assert len(summary.splitlines()) == n_rows + 1  # header + one line per row
+    assert "OptimizedGEORCEFinslerRunStats" in repr(stats)
