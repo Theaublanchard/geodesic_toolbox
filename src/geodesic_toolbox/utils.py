@@ -266,7 +266,6 @@ def get_mf_image(
         device = embeddings.device
         dtype = embeddings.dtype
     else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         dtype = torch.float32
 
     x_plot = torch.linspace(min_x, max_x, resolution, device=device, dtype=dtype)
