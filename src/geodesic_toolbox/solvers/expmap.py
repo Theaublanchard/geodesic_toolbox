@@ -96,6 +96,8 @@ class ExpMapRanders(torch.nn.Module):
         Coupling parameter for the explcit leapfrog integrator. Only used if solver is 'leapfrog_explicit'. Default is 10.0.
     n_fix_pts : int
         The number of fixed point iterations to use for the implicit leapfrog integrator. Only used if solver is 'leapfrog_implicit'. Default is 5.
+    pbar : bool
+        If True, show a progress bar for the integrator. Default is False.
     """
 
     def __init__(
@@ -107,6 +109,7 @@ class ExpMapRanders(torch.nn.Module):
         substeps: int = 1,
         omega: float = 10.0,
         n_fix_pts: int = 5,
+        pbar: bool = False,
     ):
         super().__init__()
         self.randers = randers
@@ -130,6 +133,7 @@ class ExpMapRanders(torch.nn.Module):
                 gamma=self.dt,
                 omega=self.omega,
                 substeps=self.substeps,
+                pbar=pbar
             )
         elif self.solver == "leapfrog_implicit":
             self.shooter = ImplicitLeapfrogIntegrator(
@@ -137,12 +141,14 @@ class ExpMapRanders(torch.nn.Module):
                 gamma=self.dt,
                 substeps=self.substeps,
                 n_fix_pts=self.n_fix_pts,
+                pbar=pbar
             )
         elif self.solver == "euler":
             self.shooter = HamiltonianEulerIntegrator(
                 H=self.H,
                 gamma=self.dt,
                 substeps=self.substeps,
+                pbar=pbar
             )
         else:
             raise ValueError(
