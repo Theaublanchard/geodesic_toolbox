@@ -2,13 +2,15 @@
 Graph-based geodesic solvers (Riemannian and Finsler).
 """
 
-import networkx as nx
+from itertools import combinations
+
 import numpy as np
 import torch
-from networkx import DiGraph, Graph, is_connected
+from networkx import Graph, is_connected
 from scipy.interpolate import CubicSpline
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import connected_components, dijkstra, minimum_spanning_tree
+from scipy.spatial import cKDTree
 from sklearn.neighbors import NearestNeighbors
 from torch import Tensor
 from tqdm import tqdm
@@ -267,49 +269,90 @@ class SolverGraph(GeodesicDistanceSolver):
 
     def get_cc_connections_idx(self, A, X):
         """
-        Given the adjacency matrix A and the data points X,
-        returns the indices of the connections between the connected components.
+        Return K-1 edges connecting all weakly connected components,
+        minimizing the total Euclidean length of added edges.
 
-        Parameters:
-        A (torch.Tensor): Adjacency matrix of shape (n, n).
-        X (torch.Tensor): Data points of shape (n, d).
+        Parameters
+        ----------
+        A : torch.Tensor (n,n)
+            Adjacency matrix of shape (n, n).
+        X : torch.Tensor (n,d)
+            Data points of shape (n, d).
 
-        Returns:
-        idx_correspondence (torch.Tensor) of shape (m, 2):
-        Indices of the connections between connected components.
-            where idx_correspondence[i, 0] is the index of the first point connecting the i-th component
-            and idx_correspondence[i, 1] is the index of the second point connecting the i-th component to its
-            closest component.
+        Returns
+        -------
+        edges : np.ndarray (K-1, 2)
+            Array of shape (K-1, 2) containing the indices of the points to connect.
         """
-        # Get connected components from the adjacency matrix W
-        G = Graph(A.cpu().numpy())
-        cc_list = []
-        for c in nx.connected_components(G):
-            cc_list.append(torch.tensor(list(c)))
+        if isinstance(A, torch.Tensor):
+            A = A.detach().cpu().numpy()
 
-        # minus one because the last cluster
-        # will have been compared to all previous ones
-        idx_correspondence = torch.zeros(len(cc_list) - 1, 2, dtype=torch.long)
+        X_np = X.detach().cpu().numpy() if isinstance(X, torch.Tensor) else np.asarray(X)
 
-        for i in range(len(cc_list) - 1):
-            bst_dst_i = float("inf")
-            idx_i, idx_j = None, None
-            X_cc_i = X[cc_list[i]]
-            for j in range(i + 1, len(cc_list)):
-                X_cc_j = X[cc_list[j]]
+        # 1. Find weakly connected components
+        n_cc, labels = connected_components(
+            csr_matrix(A),
+            directed=True,
+            connection="weak",
+        )
 
-                dst_ij = torch.cdist(X_cc_i, X_cc_j, p=2)
-                bst_dst = torch.min(dst_ij)
-                if bst_dst < bst_dst_i:
-                    bst_dst_i = bst_dst
-                    bst_pts = torch.argmin(dst_ij)
-                    idx_i, idx_j = torch.unravel_index(bst_pts, dst_ij.shape)
-                    # Map idx_i and idx_j to the original indices
-                    idx_i = cc_list[i][idx_i]
-                    idx_j = cc_list[j][idx_j]
-            idx_correspondence[i, 0] = idx_i
-            idx_correspondence[i, 1] = idx_j
-        return idx_correspondence
+        print(f"Found {n_cc} connected components.")
+
+        if n_cc <= 1:
+            return np.empty((0, 2), dtype=np.int64)
+
+        components = [
+            np.flatnonzero(labels == i)
+            for i in range(n_cc)
+        ]
+
+        # 2. Build KD-trees for each component
+        trees = [
+            cKDTree(X_np[idx])
+            for idx in components
+        ]
+
+        # 3. Find shortest edge between every pair of components
+        distances = np.zeros((n_cc, n_cc))
+        connections = {}
+
+        pbar = tqdm(
+            combinations(range(n_cc), 2),
+            total=n_cc * (n_cc - 1) // 2,
+            desc="Connecting components",
+            unit="pair",
+            leave=False,
+        )
+        for i, j in pbar:        
+            if len(components[i]) <= len(components[j]):
+                src, dst = i, j
+            else:
+                src, dst = j, i
+
+            d, idx = trees[dst].query(X_np[components[src]], k=1)
+
+            nearest = np.argmin(d)
+
+            u = components[src][nearest]
+            v = components[dst][idx[nearest]]
+
+            distances[i, j] = distances[j, i] = d[nearest]
+            connections[i, j] = (u, v) if src == i else (v, u)
+
+        # 4. Minimum spanning tree over components
+        mst = minimum_spanning_tree(distances).tocoo()
+
+        # 5. Recover original point indices
+        edges = np.array(
+            [
+                connections[min(i, j), max(i, j)]
+                for i, j in zip(mst.row, mst.col)
+            ],
+            dtype=np.int64,
+        )
+
+        return edges
+
 
     def connect_graph(self, A: torch.Tensor) -> torch.Tensor:
         """
@@ -824,54 +867,82 @@ class SolverGraphFinsler(torch.nn.Module):
 
         return W
 
+
+
     def get_cc_connections_idx(self, A, X):
         """
-        Given the adjacency matrix A and the data points X,
-        returns the indices of the connections between the connected components.
-
-        Parameters:
-        A (torch.Tensor): Adjacency matrix of shape (n, n).
-        X (torch.Tensor): Data points of shape (n, d).
-
-        Returns:
-        idx_correspondence (torch.Tensor) of shape (m, 2):
-        Indices of the connections between connected components.
-            where idx_correspondence[i, 0] is the index of the first point connecting the i-th component
-            and idx_correspondence[i, 1] is the index of the second point connecting the i-th component to its
-            closest component.
+        Return K-1 edges connecting all weakly connected components,
+        minimizing the total Euclidean length of added edges.
         """
-        # Get connected components from the adjacency matrix A
         if isinstance(A, torch.Tensor):
-            G = DiGraph(A.cpu().numpy())
-        else:
-            G = DiGraph(A)
-        cc_list = []
-        for c in nx.strongly_connected_components(G):
-            cc_list.append(torch.tensor(list(c)))
+            A = A.detach().cpu().numpy()
 
-        # minus one because the last cluster
-        # will have been compared to all previous ones
-        idx_correspondence = torch.zeros(len(cc_list) - 1, 2, dtype=torch.long)
+        X_np = X.detach().cpu().numpy() if isinstance(X, torch.Tensor) else np.asarray(X)
 
-        for i in range(len(cc_list) - 1):
-            bst_dst_i = float("inf")
-            idx_i, idx_j = None, None
-            X_cc_i = X[cc_list[i]]
-            for j in range(i + 1, len(cc_list)):
-                X_cc_j = X[cc_list[j]]
+        # 1. Find weakly connected components
+        n_cc, labels = connected_components(
+            csr_matrix(A),
+            directed=True,
+            connection="weak",
+        )
 
-                dst_ij = torch.cdist(X_cc_i, X_cc_j, p=2)
-                bst_dst = torch.min(dst_ij)
-                if bst_dst < bst_dst_i:
-                    bst_dst_i = bst_dst
-                    bst_pts = torch.argmin(dst_ij)
-                    idx_i, idx_j = torch.unravel_index(bst_pts, dst_ij.shape)
-                    # Map idx_i and idx_j to the original indices
-                    idx_i = cc_list[i][idx_i]
-                    idx_j = cc_list[j][idx_j]
-            idx_correspondence[i, 0] = idx_i
-            idx_correspondence[i, 1] = idx_j
-        return idx_correspondence
+        print(f"Found {n_cc} connected components.")
+
+        if n_cc <= 1:
+            return np.empty((0, 2), dtype=np.int64)
+
+        components = [
+            np.flatnonzero(labels == i)
+            for i in range(n_cc)
+        ]
+
+        # 2. Build KD-trees for each component
+        trees = [
+            cKDTree(X_np[idx])
+            for idx in components
+        ]
+
+        # 3. Find shortest edge between every pair of components
+        distances = np.zeros((n_cc, n_cc))
+        connections = {}
+
+        pbar = tqdm(
+            combinations(range(n_cc), 2),
+            total=n_cc * (n_cc - 1) // 2,
+            desc="Connecting components",
+            unit="pair",
+            leave=False,
+        )
+        for i, j in pbar:  
+            # Query points from the smaller component
+            if len(components[i]) <= len(components[j]):
+                src, dst = i, j
+            else:
+                src, dst = j, i
+
+            d, idx = trees[dst].query(X_np[components[src]], k=1)
+
+            nearest = np.argmin(d)
+
+            u = components[src][nearest]
+            v = components[dst][idx[nearest]]
+
+            distances[i, j] = distances[j, i] = d[nearest]
+            connections[i, j] = (u, v) if src == i else (v, u)
+
+        # 4. Minimum spanning tree over components
+        mst = minimum_spanning_tree(distances).tocoo()
+
+        # 5. Recover original point indices
+        edges = np.array(
+            [
+                connections[min(i, j), max(i, j)]
+                for i, j in zip(mst.row, mst.col)
+            ],
+            dtype=np.int64,
+        )
+
+        return edges
 
     def connect_graph(self, A: torch.Tensor) -> torch.Tensor:
         """
